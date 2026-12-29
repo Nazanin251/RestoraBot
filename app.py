@@ -21,7 +21,7 @@ if not ADMIN_USERNAME or not ADMIN_PASSWORD:
     raise ValueError("ADMIN_USERNAME and ADMIN_PASSWORD must be set")
 
 bot = telebot.TeleBot(BOT_TOKEN)
-app = Flask(__name__)
+
 
 user_sessions = {}
 
