@@ -5,25 +5,81 @@ from psycopg2 import Error
 from datetime import datetime, timedelta
 import os
 from functools import wraps
+from flask import Flask, request, g, has_request_context
+import json
+import hmac
+import hashlib
+import sys
+from dotenv import load_dotenv
+from threading import Lock
 
 
-
+load_dotenv(".env")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 DB_URI = os.environ.get("DB_URI")
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
 
-if __name__ == '__main__' and not all([BOT_TOKEN, DB_URI, ADMIN_USERNAME, ADMIN_PASSWORD]):
-    raise SystemExit("متغیرهای BOT_TOKEN، DB_URI، ADMIN_USERNAME و ADMIN_PASSWORD باید تنظیم شوند.")
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN is missing. Check your environment variables.")
 
-bot = telebot.TeleBot(BOT_TOKEN)
+app = Flask(__name__)
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hmac.new(
+    BOT_TOKEN.encode(), b'restaurant-webhook-v1', hashlib.sha256
+).hexdigest()
+bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
+_schema_ready = False
+_schema_lock = Lock()
 
 user_sessions = {}
 
 
+def web_session():
+    return getattr(g, 'bot_session', None) if has_request_context() else None
+
+
 def check_login(chat_id):
+    state = web_session()
+    if state is not None:
+        return state['logged_in']
     return user_sessions.get(chat_id, False)
+
+
+def set_login(chat_id, logged_in):
+    state = web_session()
+    if state is not None:
+        state['logged_in'] = logged_in
+    elif logged_in:
+        user_sessions[chat_id] = True
+    else:
+        user_sessions.pop(chat_id, None)
+
+
+def clear_next_step(chat_id):
+    state = web_session()
+    if state is not None:
+        state['pending'] = None
+    else:
+        bot.clear_step_handler_by_chat_id(chat_id)
+
+
+def register_next_step(msg, callback, *args):
+    state = web_session()
+    if state is None:
+        bot.register_next_step_handler(msg, callback, *args)
+        return
+    if callback is process_field:
+        fields, finish, values = args
+        state['pending'] = {
+            'step': 'process_field',
+            'fields': [[prompt, validator.__name__] for prompt, validator in fields],
+            'finish': finish.__name__,
+            'values': list(values)
+        }
+    else:
+        state['pending'] = {'step': callback.__name__, 'args': list(args)}
+
 
 
 def login_required(func):
@@ -42,14 +98,16 @@ def login_required(func):
 
 def get_db_connection():
     try:
-        return psycopg2.connect(DB_URI)
+        options = {"connect_timeout": 15}
+        if os.getenv("DB_PASSWORD"):
+            options["password"] = os.getenv("DB_PASSWORD")
+        return psycopg2.connect(DB_URI, **options)
     except Error as e:
         print(f"خطا در اتصال به پایگاه داده: {e}")
         return None
 
 
 def create_tables():
-    """ساخت همان پنج جدول پروژه، بدون حذف داده‌های قبلی."""
     conn = get_db_connection()
     if conn is None:
         return False
@@ -123,7 +181,6 @@ def create_tables():
         conn.close()
 
 
-# -------------------- منوها --------------------
 
 def make_menu(*buttons, row_width=2):
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=row_width)
@@ -176,7 +233,6 @@ def reports_menu():
                      'بازگشت به منوی اصلی')
 
 
-# -------------------- ورود و خروج --------------------
 
 @bot.message_handler(commands=['start', 'login'])
 def start_command(message):
@@ -184,7 +240,7 @@ def start_command(message):
     if message.chat.type != 'private':
         bot.send_message(chat_id, "لطفاً برای ورود به گفتگوی خصوصی ربات مراجعه کنید.")
         return
-    bot.clear_step_handler_by_chat_id(chat_id)
+    clear_next_step(chat_id)
     if check_login(chat_id):
         send_welcome(message)
         return
@@ -200,7 +256,7 @@ def ask_for_username(message):
         return
     msg = bot.send_message(chat_id, "نام کاربری را وارد کنید:",
                            reply_markup=types.ReplyKeyboardRemove())
-    bot.register_next_step_handler(msg, process_username)
+    register_next_step(msg, process_username)
 
 
 def process_username(message):
@@ -212,7 +268,7 @@ def process_username(message):
         ask_for_username(message)
         return
     msg = bot.send_message(message.chat.id, "رمز عبور را وارد کنید:")
-    bot.register_next_step_handler(msg, process_password, username)
+    register_next_step(msg, process_password, username)
 
 
 def process_password(message, username):
@@ -222,7 +278,7 @@ def process_password(message, username):
         start_command(message)
         return
     if ADMIN_USERNAME and ADMIN_PASSWORD and username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
-        user_sessions[chat_id] = True
+        set_login(chat_id, True)
         bot.send_message(chat_id, "ورود موفقیت‌آمیز بود!")
         send_welcome(message)
     else:
@@ -233,15 +289,15 @@ def process_password(message, username):
 @bot.message_handler(func=lambda message: message.text == 'خروج از سیستم')
 @login_required
 def logout_command(message):
-    user_sessions.pop(message.chat.id, None)
-    bot.clear_step_handler_by_chat_id(message.chat.id)
+    set_login(message.chat.id, False)
+    clear_next_step(message.chat.id)
     bot.send_message(message.chat.id, "با موفقیت از سیستم خارج شدید.", reply_markup=login_menu())
 
 
 @bot.message_handler(commands=['menu', 'help'])
 @login_required
 def send_welcome(message):
-    bot.clear_step_handler_by_chat_id(message.chat.id)
+    clear_next_step(message.chat.id)
     bot.send_message(message.chat.id, "سیستم مدیریت رستوران\nلطفاً یکی از گزینه‌های زیر را انتخاب کنید:",
                      reply_markup=main_menu())
 
@@ -287,13 +343,11 @@ def reports_menu_command(message):
     bot.send_message(message.chat.id, "نوع گزارش را انتخاب کنید:", reply_markup=reports_menu())
 
 
-# -------------------- توابع کمکی --------------------
 
 STATUS_LABELS = {'Preparing': 'در حال آماده‌سازی', 'Ready': 'آماده', 'Delivered': 'تحویل داده شده'}
 
 
 def send_list(message, title, rows, formatter):
-    """تقسیم لیست‌های بلند برای رعایت محدودیت طول پیام تلگرام."""
     if not rows:
         bot.send_message(message.chat.id, "موردی یافت نشد.")
         return
@@ -326,7 +380,6 @@ def select_rows(message, title, sql, params, formatter):
 
 
 def write_row(message, sql, params, success_text):
-    """ثبت، ویرایش یا حذف یک رکورد با RETURNING."""
     conn = get_db_connection()
     if conn is None:
         bot.send_message(message.chat.id, "خطا در اتصال به پایگاه داده.")
@@ -360,6 +413,18 @@ def valid_text(value, max_length):
     if not value or len(value) > max_length:
         raise ValueError(f"متن باید بین ۱ تا {max_length} کاراکتر باشد.")
     return value
+
+
+def valid_text_50(value):
+    return valid_text(value, 50)
+
+
+def valid_text_100(value):
+    return valid_text(value, 100)
+
+
+def valid_text_101(value):
+    return valid_text(value, 101)
 
 
 def positive_int(value):
@@ -407,13 +472,12 @@ def valid_status(value):
 
 
 def ask_fields(message, fields, callback, values=()):
-    """دریافت مرحله‌ای ورودی‌ها با همان register_next_step_handler نمونه استاد."""
     if not fields:
         callback(message, *values)
         return
     msg = bot.send_message(message.chat.id, fields[0][0] + "\n(برای لغو: /cancel)",
                            reply_markup=types.ReplyKeyboardRemove())
-    bot.register_next_step_handler(msg, process_field, fields, callback, values)
+    register_next_step(msg, process_field, fields, callback, values)
 
 
 @login_required
@@ -432,12 +496,10 @@ def process_field(message, fields, callback, values):
         ask_fields(message, fields, callback, values)
         return
     if len(fields) == 1:
-        # بازگرداندن دکمه‌ها بعد از تکمیل فرم
         bot.send_message(message.chat.id, "در حال بررسی اطلاعات...", reply_markup=main_menu())
     ask_fields(message, fields[1:], callback, values + (parsed,))
 
 
-# -------------------- مدیریت غذاها --------------------
 
 def format_food(row):
     return (f"کد غذا: {row[0]}\nنام: {row[1]}\nقیمت: {money(row[2])}\n"
@@ -463,9 +525,9 @@ def show_available_foods(message):
 @login_required
 def add_food_command(message):
     ask_fields(message, [
-        ("نام غذا را وارد کنید:", lambda v: valid_text(v, 100)),
+        ("نام غذا را وارد کنید:", valid_text_100),
         ("قیمت غذا را وارد کنید:", valid_price),
-        ("دسته‌بندی غذا را وارد کنید (مانند Main Course، Appetizer، Beverage):", lambda v: valid_text(v, 50)),
+        ("دسته‌بندی غذا را وارد کنید (مانند Main Course، Appetizer، Beverage):", valid_text_50),
         ("وضعیت موجودی (۱: موجود، ۰: ناموجود):", valid_available)
     ], process_add_food)
 
@@ -502,7 +564,6 @@ def process_change_availability(message, food_id, available):
               (available, food_id), "وضعیت موجودی غذای شماره {} تغییر کرد.")
 
 
-# -------------------- مدیریت مشتریان --------------------
 
 CUSTOMER_SELECT = "SELECT customer_id, first_name, last_name, phone FROM customers"
 
@@ -520,8 +581,8 @@ def show_customers(message):
 @bot.message_handler(func=lambda message: message.text == 'اضافه کردن مشتری')
 @login_required
 def add_customer_command(message):
-    ask_fields(message, [("نام مشتری:", lambda v: valid_text(v, 50)),
-                         ("نام خانوادگی مشتری:", lambda v: valid_text(v, 50)),
+    ask_fields(message, [("نام مشتری:", valid_text_50),
+                         ("نام خانوادگی مشتری:", valid_text_50),
                          ("شماره تلفن مشتری:", valid_phone)], process_add_customer)
 
 
@@ -566,7 +627,6 @@ def process_delete_customer(message, customer_id, confirmation):
     """, (customer_id, customer_id), "مشتری شماره {} حذف شد.")
 
 
-# -------------------- مدیریت کارکنان --------------------
 
 EMPLOYEE_SELECT = "SELECT employee_id, first_name, last_name, phone, position FROM employees"
 
@@ -584,10 +644,10 @@ def show_employees(message):
 @bot.message_handler(func=lambda message: message.text == 'اضافه کردن کارمند')
 @login_required
 def add_employee_command(message):
-    ask_fields(message, [("نام کارمند:", lambda v: valid_text(v, 50)),
-                         ("نام خانوادگی کارمند:", lambda v: valid_text(v, 50)),
+    ask_fields(message, [("نام کارمند:", valid_text_50),
+                         ("نام خانوادگی کارمند:", valid_text_50),
                          ("شماره تلفن کارمند:", valid_phone),
-                         ("سمت کارمند (مانند Cashier، Chef، Waiter، Manager):", lambda v: valid_text(v, 50))],
+                         ("سمت کارمند (مانند Cashier، Chef، Waiter، Manager):", valid_text_50)],
                process_add_employee)
 
 
@@ -603,7 +663,7 @@ def process_add_employee(message, first_name, last_name, phone, position):
 def edit_employee_command(message):
     show_employees(message)
     ask_fields(message, [("کد کارمند:", positive_int),
-                         ("سمت جدید:", lambda v: valid_text(v, 50))], process_edit_employee)
+                         ("سمت جدید:", valid_text_50)], process_edit_employee)
 
 
 def process_edit_employee(message, employee_id, position):
@@ -611,10 +671,8 @@ def process_edit_employee(message, employee_id, position):
               (position, employee_id), "سمت کارمند شماره {} تغییر کرد.")
 
 
-# -------------------- سفارش‌ها --------------------
 
 def parse_order_items(value):
-    """نمونه ورودی 1:2, 3:1 یعنی دو عدد غذای 1 و یک عدد غذای 3."""
     items = {}
     for item in value.replace('،', ',').split(','):
         parts = item.strip().split(':')
@@ -777,12 +835,11 @@ def process_change_status(message, order_id, status):
               (status, order_id), "وضعیت سفارش شماره {} به " + STATUS_LABELS[status] + " تغییر کرد.")
 
 
-# -------------------- جستجو --------------------
 
 @bot.message_handler(func=lambda message: message.text == 'جستجو با نام غذا')
 @login_required
 def search_by_food_name_command(message):
-    ask_fields(message, [("بخشی از نام غذا:", lambda v: valid_text(v, 100))], search_by_food_name)
+    ask_fields(message, [("بخشی از نام غذا:", valid_text_100)], search_by_food_name)
 
 
 def search_by_food_name(message, keyword):
@@ -793,7 +850,7 @@ def search_by_food_name(message, keyword):
 @bot.message_handler(func=lambda message: message.text == 'جستجو با دسته‌بندی غذا')
 @login_required
 def search_by_category_command(message):
-    ask_fields(message, [("نام دسته‌بندی (مانند Main Course، Appetizer، Beverage):", lambda v: valid_text(v, 50))],
+    ask_fields(message, [("نام دسته‌بندی (مانند Main Course، Appetizer، Beverage):", valid_text_50)],
                search_by_category)
 
 
@@ -805,7 +862,7 @@ def search_by_category(message, category):
 @bot.message_handler(func=lambda message: message.text == 'جستجو با نام مشتری')
 @login_required
 def search_by_customer_command(message):
-    ask_fields(message, [("نام یا نام خانوادگی مشتری:", lambda v: valid_text(v, 101))], search_by_customer)
+    ask_fields(message, [("نام یا نام خانوادگی مشتری:", valid_text_101)], search_by_customer)
 
 
 def search_by_customer(message, keyword):
@@ -826,7 +883,6 @@ def search_customer_orders(message, customer_id):
                 (customer_id,), format_order)
 
 
-# -------------------- گزارش‌ها (JOIN و GROUP BY) --------------------
 
 def format_sales(row):
     return f"تاریخ سفارش: {row[0]}\nتعداد سفارش تحویل‌شده: {row[1]}\nمجموع مبلغ: {money(row[2])}"
@@ -915,9 +971,138 @@ def unknown_message(message):
         start_command(message)
 
 
+
+def ensure_web_schema():
+    global _schema_ready
+    with _schema_lock:
+        if _schema_ready:
+            return True
+        if not create_tables():
+            return False
+        conn = get_db_connection()
+        if conn is None:
+            return False
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS bot_sessions (
+                    chat_id BIGINT PRIMARY KEY,
+                    logged_in BOOLEAN NOT NULL DEFAULT FALSE,
+                    pending JSONB,
+                    last_update BIGINT,
+                    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            conn.commit()
+            _schema_ready = True
+            return True
+        except Error as e:
+            conn.rollback()
+            print(f"خطا در ایجاد جدول نشست: {e}")
+            return False
+        finally:
+            conn.close()
+
+
+def dispatch_pending(message, pending):
+    step = pending['step']
+    if step == 'process_username':
+        process_username(message)
+    elif step == 'process_password':
+        process_password(message, *pending['args'])
+    elif step == 'process_field':
+        validators = {fn.__name__: fn for fn in (
+            valid_text_50, valid_text_100, valid_text_101, positive_int, valid_price,
+            valid_phone, valid_available, valid_status, confirm_delete, parse_order_items
+        )}
+        callbacks = {fn.__name__: fn for fn in (
+            process_add_food, process_change_price, process_change_availability,
+            process_add_customer, process_edit_customer, process_delete_customer,
+            process_add_employee, process_edit_employee, process_add_order,
+            process_order_details, process_change_status, search_by_food_name,
+            search_by_category, search_by_customer, search_customer_orders
+        )}
+        fields = [(prompt, validators[name]) for prompt, name in pending['fields']]
+        process_field(message, fields, callbacks[pending['finish']], tuple(pending['values']))
+    else:
+        start_command(message)
+
+
+@app.get('/')
+def health():
+    return 'Restaurant bot is running', 200
+
+
+@app.post('/webhook')
+def webhook():
+    secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token', '')
+    if not WEBHOOK_SECRET or not hmac.compare_digest(secret, WEBHOOK_SECRET):
+        return 'Forbidden', 403
+    if not all([BOT_TOKEN, DB_URI, ADMIN_USERNAME, ADMIN_PASSWORD]):
+        return 'Bot configuration is incomplete', 503
+    try:
+        update = types.Update.de_json(request.get_json(force=True))
+    except (ValueError, TypeError, KeyError):
+        return 'Invalid update', 400
+    if not update.message or update.message.chat.type != 'private':
+        return 'OK', 200
+    if not ensure_web_schema():
+        return 'Database unavailable', 503
+
+    chat_id = update.message.chat.id
+    conn = get_db_connection()
+    if conn is None:
+        return 'Database unavailable', 503
+    try:
+        cur = conn.cursor()
+        cur.execute("INSERT INTO bot_sessions (chat_id) VALUES (%s) ON CONFLICT DO NOTHING", (chat_id,))
+        cur.execute("""
+            SELECT logged_in, pending, last_update,
+                   updated_at > CURRENT_TIMESTAMP - INTERVAL '8 hours'
+            FROM bot_sessions WHERE chat_id = %s FOR UPDATE
+        """, (chat_id,))
+        logged_in, pending, last_update, fresh = cur.fetchone()
+        if last_update is not None and update.update_id == last_update:
+            conn.commit()
+            return 'OK', 200
+        g.bot_session = {'logged_in': bool(logged_in and fresh), 'pending': pending if fresh else None}
+        pending = g.bot_session['pending']
+        if pending:
+            g.bot_session['pending'] = None
+            dispatch_pending(update.message, pending)
+        else:
+            bot.process_new_updates([update])
+        cur.execute("""
+            UPDATE bot_sessions
+            SET logged_in = %s, pending = %s::jsonb, last_update = %s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE chat_id = %s
+        """, (g.bot_session['logged_in'], json.dumps(g.bot_session['pending']) if g.bot_session['pending'] else None,
+              update.update_id, chat_id))
+        conn.commit()
+        return 'OK', 200
+    except Exception as e:
+        conn.rollback()
+        print(f"Webhook processing error: {type(e).__name__}")
+        return 'Processing failed', 500
+    finally:
+        conn.close()
+
+
 if __name__ == '__main__':
-    if create_tables():
+    if len(sys.argv) > 1 and sys.argv[1] == '--webhook':
+        if len(sys.argv) != 3 or not sys.argv[2].startswith('https://'):
+            raise SystemExit("Usage: py -3.13 app.py --webhook https://your-project.vercel.app")
+        url = sys.argv[2].rstrip('/') + '/webhook'
+        if bot.set_webhook(url=url, secret_token=WEBHOOK_SECRET,
+                           allowed_updates=['message'], max_connections=1):
+            print("Webhook registered successfully")
+        else:
+            raise SystemExit("Webhook registration failed.")
+    else:
+        if not all([DB_URI, ADMIN_USERNAME, ADMIN_PASSWORD]):
+            raise SystemExit("Check DB_URI, ADMIN_USERNAME and ADMIN_PASSWORD.")
+        if not create_tables():
+            raise SystemExit("اتصال یا ایجاد جداول پایگاه داده ناموفق بود.")
         print("Running .....")
         bot.polling(none_stop=True)
-    else:
-        raise SystemExit("اتصال یا ایجاد جداول پایگاه داده ناموفق بود.")
